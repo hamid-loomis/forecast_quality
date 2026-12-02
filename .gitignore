@@ -1,0 +1,16 @@
+# Python environment and caches
+.venv/
+__pycache__/
+
+# IDE settings
+.idea/
+
+# Data and generated outputs (large and possibly confidential; keep out of git)
+PROD-data/
+october 2026 r2 forecasts/
+forecast_accuracy_output/
+profile_output/
+*.csv
+*.csv.gz
+*.pkl
+*.pickle
