@@ -14,6 +14,20 @@ python .\combine_forecasts_actuals.py `
 By default, actuals come from the newest `all-demand` export in `PROD-data`. Use
 `--actuals-file` to pin an exact snapshot or `--actuals-folder` to search another folder.
 
+To include historical-demand scoring metadata:
+
+```powershell
+python .\combine_forecasts_actuals.py `
+  --forecast-file "<forecast-file>" `
+  --scores-file "<historical-score-snapshot.csv>" `
+  --out "<combined-file.csv.gz>" `
+  --trust-pickle
+```
+
+Scores are optional. By default, the script requires the score `as_of_date` to be
+one calendar day before `ForecastRunDate`; use `--score-lead-days N` for a
+different intentional cadence.
+
 ## Join keys
 
 The join uses:
@@ -54,6 +68,29 @@ The combined output retains the selected forecast fields and adds:
 - `horizon_days`, calculated as target day minus forecast run day
 - `forecast_file`
 - `actuals_file`
+
+When `--scores-file` is supplied, each forecast horizon row also retains a compact
+copy of the score metadata:
+
+- `historical_as_of_date`
+- `historical_activity_score_0_to_5`
+- `historical_score_0_to_5`
+- `historical_scoring_method`
+- `historical_series_type`
+- `historical_score_status`
+- `historical_status`
+- `historical_is_intermittent`
+- `historical_score_cap`
+- `historical_score_cap_applied`
+- `historical_recent_inactive_run_cap_triggered`
+- `historical_score_cap_state`
+- `score_match_status`
+- `scores_file`
+
+The score is joined on `clientId`, `c3BranchId`, `clientDenomId`, and
+`baseDenomId`. Duplicate score keys and forecast/score date mismatches fail rather
+than attaching an ambiguous or time-leaked score. Rows with no score receive
+`score_match_status = no_score_row`; the score fields remain blank.
 
 Forecast and actual values are not rescaled. Confirm unit and sign conventions before evaluation.
 Negative horizons are retained in the combined file but excluded from forward-accuracy metrics.

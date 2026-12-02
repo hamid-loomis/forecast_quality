@@ -9,6 +9,7 @@ import pandas as pd
 from pandas.api.types import is_datetime64_any_dtype, is_integer_dtype
 
 from forecast_reader import latest_forecast, read_export
+from join_scores_forecast_accuracy import SCORE_ANALYSIS_COLUMNS, attach_score_features
 
 
 ID_PARTS = ["clientId", "c3BranchId", "clientDenomId"]
@@ -122,6 +123,17 @@ def main() -> None:
     source.add_argument("--actuals-folder", type=Path, help="Find the newest all-demand export here (default: PROD-data).")
     parser.add_argument("--out", type=Path, required=True, help="Output .csv or .csv.gz path.")
     parser.add_argument("--trust-pickle", action="store_true", help="Allow reading trusted pandas pickles.")
+    parser.add_argument(
+        "--scores-file",
+        type=Path,
+        help="Optional historical-demand score snapshot to attach by series.",
+    )
+    parser.add_argument(
+        "--score-lead-days",
+        type=int,
+        default=1,
+        help="Days after score as_of_date for the forecast run (default: 1).",
+    )
     args = parser.parse_args()
     if not args.out.name.lower().endswith((".csv", ".csv.gz")):
         parser.error("--out must end in .csv or .csv.gz.")
@@ -130,11 +142,27 @@ def main() -> None:
         actuals_path = args.actuals_file or latest_forecast(
             args.actuals_folder or Path("PROD-data"), prefix="all-demand"
         )
-        if args.out.resolve() in {args.forecast_file.resolve(), actuals_path.resolve()}:
+        input_paths = {args.forecast_file.resolve(), actuals_path.resolve()}
+        if args.scores_file is not None:
+            input_paths.add(args.scores_file.resolve())
+        if args.out.resolve() in input_paths:
             raise ValueError("--out must not overwrite an input export.")
         forecast = prepare_forecast(read_export(args.forecast_file, trust_pickle=args.trust_pickle))
         joined = attach_actuals(forecast, read_export(actuals_path, trust_pickle=args.trust_pickle))
-        joined = joined.assign(forecast_file=args.forecast_file.name, actuals_file=actuals_path.name)
+        provenance = {
+            "forecast_file": args.forecast_file.name,
+            "actuals_file": actuals_path.name,
+        }
+        if args.scores_file is not None:
+            scores = pd.read_csv(args.scores_file, low_memory=False)
+            joined = attach_score_features(
+                joined,
+                scores,
+                score_lead_days=args.score_lead_days,
+                score_columns=SCORE_ANALYSIS_COLUMNS,
+            )
+            provenance["scores_file"] = args.scores_file.name
+        joined = joined.assign(**provenance)
         write_output(joined, args.out)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"Could not combine forecast and actuals: {exc}\n")
@@ -143,6 +171,10 @@ def main() -> None:
     counts = joined["actual_match_status"].value_counts()
     for status in ("matched", "no_actual_row", "invalid_actual"):
         print(f"  {status}: {counts.get(status, 0):,}")
+    if args.scores_file is not None:
+        score_counts = joined["score_match_status"].value_counts()
+        for status in ("matched", "no_score_row"):
+            print(f"  score {status}: {score_counts.get(status, 0):,}")
 
 
 if __name__ == "__main__":

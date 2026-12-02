@@ -10,6 +10,7 @@ PROD-data/
 october 2026 r2 forecasts/
 forecast_accuracy_output/
 profile_output/
+score_comparison_output/
 *.csv
 *.csv.gz
 *.pkl

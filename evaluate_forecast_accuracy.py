@@ -19,6 +19,22 @@ REQUIRED_COLUMNS = [
     "actual_match_status",
 ]
 SUMMARY_KEYS = ["unique_id", "ForecastRunDate", "baseDenomId"]
+SERIES_METADATA_COLUMNS = [
+    "historical_as_of_date",
+    "historical_activity_score_0_to_5",
+    "historical_score_0_to_5",
+    "historical_scoring_method",
+    "historical_series_type",
+    "historical_score_status",
+    "historical_status",
+    "historical_is_intermittent",
+    "historical_score_cap",
+    "historical_score_cap_applied",
+    "historical_recent_inactive_run_cap_triggered",
+    "historical_score_cap_state",
+    "score_match_status",
+    "scores_file",
+]
 MATCH_STATUSES = {"matched", "no_actual_row", "invalid_actual"}
 BASE_DENOM_GROUPS = {"1-5": (1, 5), "6-14": (6, 14)}
 OUTPUT_NAME = "forecast_accuracy_by_series.csv"
@@ -106,6 +122,16 @@ def prepare_accuracy_data(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 def summarize_accuracy(detail: pd.DataFrame) -> pd.DataFrame:
+    metadata_columns = [
+        column for column in SERIES_METADATA_COLUMNS if column in detail.columns
+    ]
+    for column in metadata_columns:
+        distinct = detail.groupby(SUMMARY_KEYS, sort=False, dropna=False)[column].nunique(
+            dropna=False
+        )
+        if distinct.gt(1).any():
+            raise ValueError(f"{column} must be constant within each forecast series and run.")
+
     forecast = detail["best_forecast"].to_numpy()
     actual = detail["actualDemand"].to_numpy()
     scoreable = detail["accuracy_status"].eq("scored").to_numpy()
@@ -144,9 +170,16 @@ def summarize_accuracy(detail: pd.DataFrame) -> pd.DataFrame:
     nrmse_rms[defined] = np.sqrt(squared_error[defined] / squared_actual[defined])
     nrmse_rms[has_scores & (squared_actual == 0) & (squared_error == 0)] = 0.0
     summary["nrmse_rms"] = nrmse_rms
-    return summary.drop(
+    summary = summary.drop(
         columns=["_squared_error", "_squared_actual"]
     )
+    if metadata_columns:
+        metadata = (
+            work.groupby(SUMMARY_KEYS, as_index=False, sort=True)
+            .agg(**{column: (column, "first") for column in metadata_columns})
+        )
+        summary = summary.merge(metadata, on=SUMMARY_KEYS, how="left", validate="one_to_one")
+    return summary
 
 
 def evaluate_paths(paths: list[Path], base_denom_group: str | None = None) -> pd.DataFrame:
@@ -157,16 +190,23 @@ def evaluate_paths(paths: list[Path], base_denom_group: str | None = None) -> pd
             missing = [column for column in REQUIRED_COLUMNS if column not in columns]
             if missing:
                 raise ValueError(f"Missing required columns: {', '.join(missing)}")
-            frame = pd.read_csv(path, usecols=REQUIRED_COLUMNS)
+            available_metadata = [
+                column for column in SERIES_METADATA_COLUMNS if column in columns
+            ]
+            frame = pd.read_csv(
+                path,
+                usecols=[*REQUIRED_COLUMNS, *available_metadata],
+                low_memory=False,
+            )
             detail = prepare_accuracy_data(frame)
             if base_denom_group is not None:
                 lower, upper = BASE_DENOM_GROUPS[base_denom_group]
                 detail = detail.loc[detail["baseDenomId"].between(lower, upper)]
+            if detail.empty:
+                continue
+            summary = summarize_accuracy(detail)
         except (OSError, ValueError) as exc:
             raise ValueError(f"{path.name}: {exc}") from exc
-        if detail.empty:
-            continue
-        summary = summarize_accuracy(detail)
         summary.insert(0, "combined_file", path.name)
         summary.insert(1, "base_denom_group", base_denom_group or "all")
         summaries.append(summary)

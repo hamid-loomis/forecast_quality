@@ -83,6 +83,97 @@ class EvaluateAccuracyTest(unittest.TestCase):
         self.assertEqual(1, scored["invalid_actual_rows"])
         self.assertEqual(1, scored["pre_run_rows"])
 
+    def test_summary_preserves_series_score_metadata(self):
+        frame = combined_frame().assign(
+            historical_as_of_date="2026-10-06",
+            historical_score_0_to_5=2.5,
+            historical_series_type="regular",
+            historical_score_cap=2.5,
+            historical_score_cap_applied=True,
+            historical_recent_inactive_run_cap_triggered=True,
+            historical_score_cap_state="applied",
+            score_match_status="matched",
+            scores_file="scores.csv",
+        )
+
+        summary = summarize_accuracy(prepare_accuracy_data(frame))
+
+        self.assertEqual(1, len(summary))
+        self.assertEqual(2.5, summary.loc[0, "historical_score_0_to_5"])
+        self.assertEqual("regular", summary.loc[0, "historical_series_type"])
+        self.assertEqual("applied", summary.loc[0, "historical_score_cap_state"])
+        self.assertEqual("scores.csv", summary.loc[0, "scores_file"])
+
+    def test_inconsistent_series_score_metadata_fails(self):
+        frame = combined_frame().assign(
+            historical_series_type="regular",
+            score_match_status="matched",
+        )
+        frame.loc[1, "historical_series_type"] = "intermittent"
+
+        with self.assertRaisesRegex(
+            ValueError, "historical_series_type must be constant"
+        ):
+            summarize_accuracy(prepare_accuracy_data(frame))
+
+    def test_evaluate_paths_preserves_metadata_and_filename_context(self):
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            source = folder / "combined.csv.gz"
+            enriched = combined_frame().assign(
+                historical_as_of_date="2026-10-06",
+                historical_score_0_to_5=2.5,
+                historical_series_type="regular",
+                historical_score_cap=2.5,
+                historical_score_cap_applied=True,
+                historical_recent_inactive_run_cap_triggered=True,
+                historical_score_cap_state="applied",
+                score_match_status="matched",
+                scores_file="scores.csv",
+            )
+            enriched.to_csv(source, index=False, compression="gzip")
+
+            summary = evaluate_paths([source])
+
+            self.assertEqual(2.5, summary.loc[0, "historical_score_0_to_5"])
+            self.assertEqual("regular", summary.loc[0, "historical_series_type"])
+            self.assertEqual("combined.csv.gz", summary.loc[0, "combined_file"])
+
+            inconsistent = enriched.copy()
+            inconsistent.loc[1, "historical_series_type"] = "intermittent"
+            inconsistent.to_csv(source, index=False, compression="gzip")
+            with self.assertRaisesRegex(
+                ValueError,
+                r"combined\.csv\.gz: historical_series_type must be constant",
+            ):
+                evaluate_paths([source])
+
+    def test_evaluate_paths_combines_legacy_and_score_enriched_files(self):
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            legacy = folder / "legacy.csv"
+            enriched = folder / "enriched.csv"
+            combined_frame().to_csv(legacy, index=False)
+            combined_frame().assign(
+                unique_id="s2",
+                historical_series_type="intermittent",
+                historical_score_0_to_5=3.5,
+                historical_score_cap_state="none",
+                score_match_status="matched",
+                scores_file="scores.csv",
+            ).to_csv(enriched, index=False)
+
+            summary = evaluate_paths([legacy, enriched])
+
+        self.assertEqual({"s1", "s2"}, set(summary["unique_id"]))
+        self.assertTrue(pd.isna(summary.loc[summary["unique_id"].eq("s1"), "historical_score_0_to_5"].iloc[0]))
+        self.assertEqual(
+            3.5,
+            summary.loc[
+                summary["unique_id"].eq("s2"), "historical_score_0_to_5"
+            ].iloc[0],
+        )
+
     def test_all_zero_pairs_have_zero_nrmse_rms(self):
         frame = combined_frame().iloc[[1]].copy()
 

@@ -66,6 +66,55 @@ Ranges are inclusive and applied before scoring. Write each group to a separate 
 - Exclusion counts
 - `nrmse_rms`
 
+When the combined input includes historical score metadata, the summary also
+retains the final and activity scores, series type/status, cap values and flags,
+cap state, score match status, score as-of date, and score-file provenance. This
+allows accuracy to be compared across regular/intermittent and capped/un-capped
+groups without rejoining a second time. The evaluator fails if any of these
+series-level fields changes between horizon rows for the same forecast series.
+
 `nrmse_rms_histogram.png` shows positive values on a logarithmic scale and reports exact-zero
 and blank counts. The log scale is used because the distribution can span several orders of
 magnitude; equal visual widths represent multiplicative rather than additive differences.
+
+## Weekly aggregate accuracy
+
+`evaluate_weekly_forecast_accuracy.py` evaluates weekly forecast and actual
+totals rather than daily timing:
+
+```powershell
+python .\evaluate_weekly_forecast_accuracy.py `
+  --file ".\forecast_accuracy_output\october-29-2026\forecast_actuals.csv.gz" `
+  --base-denom-group "1-5" `
+  --out ".\forecast_accuracy_output\october-29-2026\weekly-accuracy\base-denom-1-5"
+```
+
+Weeks are Monday through Sunday. The script sums signed forecast and actual
+values only for scored days:
+
+```text
+weekly_error = sum(best_forecast) - sum(actualDemand)
+weekly_nrmse_rms = sqrt(weekly_error² / weekly_actual²)
+```
+
+This intentionally measures weekly volume agreement; forecast errors on
+different days can offset within the weekly totals.
+
+The weekly detail distinguishes `complete`, `horizon_partial`, `data_partial`,
+and `unscored` weeks. A complete week has seven forecast calendar days and
+seven scored days. The series/horizon output excludes all partial and unscored
+weeks, then pools their weekly squared-error and actual-squared components:
+
+```text
+horizon_weekly_nrmse =
+  sqrt(sum(complete_week_error²) / sum(complete_week_actual²))
+```
+
+The evaluator writes:
+
+- `forecast_accuracy_by_week.csv`
+- `forecast_accuracy_by_series_weekly.csv`
+- `weekly_nrmse_rms_histogram.png`
+
+Historical score, series type, cap state, and source provenance are retained
+when the combined input contains them.

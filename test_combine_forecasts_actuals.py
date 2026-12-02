@@ -3,9 +3,15 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import numpy as np
 import pandas as pd
 
-from combine_forecasts_actuals import ACTUAL_COLUMNS, attach_actuals, main, prepare_forecast
+from combine_forecasts_actuals import (
+    ACTUAL_COLUMNS,
+    attach_actuals,
+    main,
+    prepare_forecast,
+)
 
 
 def forecast_frame():
@@ -32,6 +38,29 @@ def actuals_frame():
             [46, 26178, 616, "2026-10-09 00:00:00", 700.0],
         ],
         columns=ACTUAL_COLUMNS,
+    )
+
+
+def score_frame():
+    return pd.DataFrame(
+        {
+            "clientId": [45, 46],
+            "c3BranchId": [26178, 26178],
+            "clientDenomId": [616, 616],
+            "baseDenomId": [3, 3],
+            "as_of_date": ["2026-10-06", "2026-10-06"],
+            "activity_score_0_to_5": [4.8, 2.0],
+            "score_0_to_5": [2.5, 2.0],
+            "scoring_method": ["regular", "intermittent"],
+            "score_status": ["scored", "scored"],
+            "status": [np.nan, "intermittent"],
+            "is_intermittent": [np.nan, True],
+            "score_cap": [2.5, 5.0],
+            "score_cap_applied": [True, False],
+            "recent_inactive_run_cap_triggered": [True, False],
+            "reason": ["Inactive demand gap", "Intermittent demand"],
+            "evidence": ["Recent gap exceeded threshold", "Irregular gaps"],
+        }
     )
 
 
@@ -98,6 +127,70 @@ class JoinTest(unittest.TestCase):
         self.assertEqual(["forecast.csv"], joined["forecast_file"].unique().tolist())
         self.assertEqual([actuals_name], joined["actuals_file"].unique().tolist())
         self.assertEqual(4, len(joined))
+
+    def test_cli_attaches_optional_score_features_to_every_forecast_row(self):
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            forecast_path = folder / "forecast.csv"
+            actuals_path = (
+                folder
+                / "all-demand-00000000-0000-0000-0000-000000000000-2026-11-29.csv"
+            )
+            scores_path = folder / "scores.csv"
+            output = folder / "joined.csv.gz"
+            forecast_frame().to_csv(forecast_path, index=False)
+            actuals_frame().to_csv(actuals_path, index=False)
+            score_frame().to_csv(scores_path, index=False)
+            args = [
+                "combine_forecasts_actuals.py",
+                "--forecast-file",
+                str(forecast_path),
+                "--actuals-file",
+                str(actuals_path),
+                "--scores-file",
+                str(scores_path),
+                "--out",
+                str(output),
+            ]
+            with patch("sys.argv", args):
+                main()
+
+            joined = pd.read_csv(output)
+
+        self.assertEqual(["matched"], joined["score_match_status"].unique().tolist())
+        self.assertEqual([2.5], joined["historical_score_0_to_5"].unique().tolist())
+        self.assertEqual(["regular"], joined["historical_series_type"].unique().tolist())
+        self.assertEqual(["applied"], joined["historical_score_cap_state"].unique().tolist())
+        self.assertEqual(["scores.csv"], joined["scores_file"].unique().tolist())
+
+    def test_score_date_mismatch_fails_before_writing_output(self):
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            forecast_path = folder / "forecast.csv"
+            actuals_path = folder / "actuals.csv"
+            scores_path = folder / "scores.csv"
+            output = folder / "joined.csv.gz"
+            forecast_frame().to_csv(forecast_path, index=False)
+            actuals_frame().to_csv(actuals_path, index=False)
+            scores = score_frame()
+            scores["as_of_date"] = "2026-10-05"
+            scores.to_csv(scores_path, index=False)
+            args = [
+                "combine_forecasts_actuals.py",
+                "--forecast-file",
+                str(forecast_path),
+                "--actuals-file",
+                str(actuals_path),
+                "--scores-file",
+                str(scores_path),
+                "--out",
+                str(output),
+            ]
+
+            with patch("sys.argv", args), self.assertRaises(SystemExit):
+                main()
+
+            self.assertFalse(output.exists())
 
 
 if __name__ == "__main__":
