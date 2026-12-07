@@ -287,5 +287,97 @@ class EvaluateAccuracyTest(unittest.TestCase):
         self.assertEqual({"s1", "s2"}, set(summary["unique_id"]))
 
 
+class ValueScaleTest(unittest.TestCase):
+    def test_normalized_scale_matches_raw_nrmse_for_constant_denom(self):
+        frame = combined_frame()
+        frame["best_forecast_normalized"] = frame["best_forecast"] / 10
+        frame["actualDemand_normalized"] = frame["actualDemand"] / 10
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "combined.csv"
+            frame.to_csv(path, index=False)
+            raw = evaluate_paths([path], value_scale="raw")
+            normalized = evaluate_paths([path], value_scale="normalized")
+
+        self.assertEqual(["raw"], raw["value_scale"].unique().tolist())
+        self.assertEqual(["normalized"], normalized["value_scale"].unique().tolist())
+        self.assertAlmostEqual(
+            raw["nrmse_rms"].iloc[0], normalized["nrmse_rms"].iloc[0], places=12
+        )
+
+    def test_normalized_scale_requires_normalized_columns(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "combined.csv"
+            combined_frame().to_csv(path, index=False)
+            with self.assertRaisesRegex(ValueError, "best_forecast_normalized"):
+                evaluate_paths([path], value_scale="normalized")
+
+
+class PickleInputTest(unittest.TestCase):
+    def new_export_frame(self):
+        """Mirror preprocessing/join_forecast_demand.py output, which carries the derived columns."""
+        frame = combined_frame()
+        actual_filled = np.array([False, False, False, False, True, False, False, False])
+        return frame.assign(
+            ds=pd.to_datetime(frame["ds"]),
+            actualDemand=frame["actualDemand"].where(~actual_filled, 0.0),
+            actual_filled=actual_filled,
+            denom_value=10.0,
+            best_forecast_normalized=frame["best_forecast"] / 10.0,
+            actualDemand_normalized=frame["actualDemand"].where(~actual_filled, 0.0) / 10.0,
+        )
+
+    def test_pickle_export_is_scored_with_trust_flag(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "forecast_demand_scored.pkl"
+            self.new_export_frame().to_pickle(path)
+
+            with self.assertRaisesRegex(ValueError, "binary pickle"):
+                evaluate_paths([path])
+            summary = evaluate_paths([path], trust_pickle=True)
+
+        self.assertEqual(4, summary.loc[0, "scored_periods"])
+        self.assertEqual(-1, summary.loc[0, "forecast_horizon_min_days"])
+        self.assertEqual(6, summary.loc[0, "forecast_horizon_max_days"])
+        self.assertEqual(1, summary.loc[0, "no_actual_rows"])
+        self.assertEqual(1, summary.loc[0, "invalid_forecast_rows"])
+        self.assertEqual(1, summary.loc[0, "invalid_actual_rows"])
+        self.assertEqual(1, summary.loc[0, "pre_run_rows"])
+        self.assertAlmostEqual(np.sqrt(1.5), summary.loc[0, "nrmse_rms"])
+
+    def test_normalized_scale_reads_normalized_columns(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "forecast_demand_scored.pkl"
+            self.new_export_frame().to_pickle(path)
+            raw = evaluate_paths([path], trust_pickle=True, value_scale="raw")
+            normalized = evaluate_paths([path], trust_pickle=True, value_scale="normalized")
+
+        self.assertEqual(["normalized"], normalized["value_scale"].unique().tolist())
+        self.assertAlmostEqual(
+            raw["nrmse_rms"].iloc[0], normalized["nrmse_rms"].iloc[0], places=12
+        )
+
+    def test_cli_accepts_pickle_with_trust_flag(self):
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            source = folder / "forecast_demand_scored.pkl"
+            self.new_export_frame().to_pickle(source)
+            output = folder / "accuracy"
+            args = [
+                "evaluate_forecast_accuracy.py",
+                "--file",
+                str(source),
+                "--trust-pickle",
+                "--out",
+                str(output),
+            ]
+            with patch("sys.argv", args):
+                main()
+
+            summary = pd.read_csv(output / "forecast_accuracy_by_series.csv")
+
+        self.assertEqual(1, len(summary))
+        self.assertEqual(["forecast_demand_scored.pkl"], summary["combined_file"].tolist())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,7 +11,38 @@ python .\evaluate_forecast_accuracy.py `
   --out "<accuracy-folder>"
 ```
 
-The input can be one combined CSV/CSV.GZ file or a folder of combined files.
+The input can be one combined CSV/CSV.GZ file, one pandas pickle, or a folder of these.
+
+Pickles (for example `preprocessing/output/forecast_demand_scored-*.pkl`) require
+`--trust-pickle`. `preprocessing/join_forecast_demand.py` writes the columns the evaluator
+reads:
+
+- `actual_match_status`: `no_actual_row` where `actual_filled` is true, otherwise `matched`.
+- `horizon_days`: `ds` minus `ForecastRunDate` in calendar days.
+- `best_forecast_normalized` and `actualDemand_normalized`: raw values divided by `denom_value`,
+  which must be positive. Used only with `--value-scale normalized`.
+
+```powershell
+python .\evaluate_forecast_accuracy.py `
+  --file ".\preprocessing\output\forecast_demand_scored-2026-10-29.pkl" `
+  --trust-pickle `
+  --out "<accuracy-folder>"
+```
+
+## Value scale
+
+Use `--value-scale normalized` to score `best_forecast_normalized` and
+`actualDemand_normalized` (both divided by `denom_value`) instead of the raw values:
+
+```powershell
+python .\evaluate_forecast_accuracy.py `
+  --file "<combined-file.csv.gz>" `
+  --value-scale normalized `
+  --out "<accuracy-folder>"
+```
+
+The default is `raw`. Summaries record the chosen scale in `value_scale`. NRMSE_RMS is unchanged by
+normalization because the denominator scales with the numerator.
 
 ## Scoring eligibility
 
@@ -118,3 +149,19 @@ The evaluator writes:
 
 Historical score, series type, cap state, and source provenance are retained
 when the combined input contains them.
+
+## Error histogram
+
+`plot_error_histogram.py` plots the absolute forecast error for each scored row
+(`best_forecast - actualDemand` on the chosen value scale), using the same log-scale style as the
+NRMSE_RMS histogram:
+
+```powershell
+python .\plot_error_histogram.py `
+  --file ".\forecast_accuracy_output\october-29-2026\forecast_actuals.csv.gz" `
+  --base-denom-group 1-5 `
+  --value-scale normalized `
+  --out ".\forecast_accuracy_output\october-29-2026\error-histogram\base-denom-1-5\normalized"
+```
+
+The plot reports exact-zero, over-forecast, and under-forecast row counts.

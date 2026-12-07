@@ -8,9 +8,11 @@ import pandas as pd
 from evaluate_weekly_forecast_accuracy import (
     evaluate_file,
     prepare_weekly_detail,
+    summarize_nrmse_by_week,
     summarize_weekly_horizon,
     summarize_weeks,
     weekly_histogram_values,
+    write_nrmse_by_week_histograms,
     write_weekly_histogram,
 )
 
@@ -135,6 +137,67 @@ class EvaluateWeeklyForecastAccuracyTest(unittest.TestCase):
 
         self.assertEqual({"s1"}, set(weeks["unique_id"]))
         self.assertEqual({"s1"}, set(horizon["unique_id"]))
+
+    def test_evaluate_file_reads_scored_pickle_with_trust_flag(self):
+        frame = frame_for_week().assign(
+            ds=lambda rows: pd.to_datetime(rows["ds"]),
+            actual_filled=False,
+            denom_value=10.0,
+            best_forecast_normalized=lambda rows: rows["best_forecast"] / 10.0,
+            actualDemand_normalized=lambda rows: rows["actualDemand"] / 10.0,
+        )
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "forecast_demand_scored.pkl"
+            frame.to_pickle(path)
+
+            with self.assertRaisesRegex(ValueError, "binary pickle"):
+                evaluate_file(path)
+            weeks, horizon = evaluate_file(path, trust_pickle=True)
+            normalized_weeks, normalized_horizon = evaluate_file(
+                path, value_scale="normalized", trust_pickle=True
+            )
+
+        np.testing.assert_allclose(
+            weeks["weekly_actual"].to_numpy() / 10.0,
+            normalized_weeks["weekly_actual"].to_numpy(),
+        )
+        self.assertEqual(
+            horizon.loc[0, "weekly_nrmse_rms"],
+            normalized_horizon.loc[0, "weekly_nrmse_rms"],
+        )
+
+    def test_nrmse_by_week_uses_only_that_weeks_scored_days(self):
+        detail = prepare_weekly_detail(frame_for_week())
+        by_week = summarize_nrmse_by_week(detail, summarize_weeks(detail))
+
+        second = by_week.loc[by_week["week_start_date"].eq(pd.Timestamp("2026-11-02"))].iloc[0]
+        self.assertEqual("complete", second["week_status"])
+        # Nov 2-8: forecast 10 each day; errors 20, 0, 10, -10, -10, -10, -10; actual squares sum 1800.
+        self.assertAlmostEqual(np.sqrt(900 / 1800), second["nrmse_rms"])
+        self.assertEqual(3, by_week["week_start_date"].nunique())
+
+    def test_nrmse_by_week_histograms_plot_each_complete_week(self):
+        days = pd.date_range("2026-11-02", periods=21, freq="D")
+        frame = pd.DataFrame(
+            {
+                "unique_id": "s1",
+                "baseDenomId": 1,
+                "ForecastRunDate": "2026-10-29",
+                "ds": days,
+                "horizon_days": (days - pd.Timestamp("2026-10-29")).days,
+                "best_forecast": 10.0,
+                "actualDemand": np.arange(1, 22, dtype=float),
+                "actual_match_status": "matched",
+            }
+        )
+        detail = prepare_weekly_detail(frame)
+        by_week = summarize_nrmse_by_week(detail, summarize_weeks(detail))
+        self.assertEqual(3, by_week.loc[by_week["week_status"].eq("complete")]["week_start_date"].nunique())
+
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "by_week.png"
+            write_nrmse_by_week_histograms(by_week, path)
+            self.assertGreater(path.stat().st_size, 0)
 
     def test_weekly_histogram_keeps_positive_zero_and_blank_separate(self):
         summary = pd.DataFrame(
