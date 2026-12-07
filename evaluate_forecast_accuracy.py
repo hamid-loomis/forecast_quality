@@ -7,6 +7,8 @@ import numpy as np
 import pandas as pd
 from pandas.api.types import is_datetime64_any_dtype
 
+from forecast_reader import read_export
+
 
 REQUIRED_COLUMNS = [
     "unique_id",
@@ -37,8 +39,18 @@ SERIES_METADATA_COLUMNS = [
 ]
 MATCH_STATUSES = {"matched", "no_actual_row", "invalid_actual"}
 BASE_DENOM_GROUPS = {"1-5": (1, 5), "6-14": (6, 14)}
+SERIES_TYPE_CHOICES = ("all", "regular", "intermittent")
 OUTPUT_NAME = "forecast_accuracy_by_series.csv"
 NRMSE_RMS_HISTOGRAM_NAME = "nrmse_rms_histogram.png"
+PICKLE_SUFFIXES = (".pkl", ".pickle")
+INPUT_SUFFIXES = (".csv", ".csv.gz", *PICKLE_SUFFIXES)
+VALUE_SCALES = {
+    "raw": {},
+    "normalized": {
+        "best_forecast": "best_forecast_normalized",
+        "actualDemand": "actualDemand_normalized",
+    },
+}
 
 
 def input_paths(folder: Path) -> list[Path]:
@@ -46,10 +58,10 @@ def input_paths(folder: Path) -> list[Path]:
         raise FileNotFoundError(f"Input folder does not exist: {folder}")
     paths = sorted(
         path for path in folder.iterdir()
-        if path.is_file() and path.name.lower().endswith((".csv", ".csv.gz"))
+        if path.is_file() and path.name.lower().endswith(INPUT_SUFFIXES)
     )
     if not paths:
-        raise FileNotFoundError(f"No .csv or .csv.gz files in {folder}")
+        raise FileNotFoundError(f"No .csv, .csv.gz, or pickle files in {folder}")
     return paths
 
 
@@ -182,26 +194,76 @@ def summarize_accuracy(detail: pd.DataFrame) -> pd.DataFrame:
     return summary
 
 
-def evaluate_paths(paths: list[Path], base_denom_group: str | None = None) -> pd.DataFrame:
+def select_value_scale(frame: pd.DataFrame, value_scale: str) -> pd.DataFrame:
+    """Use the chosen value scale as best_forecast and actualDemand."""
+    mapping = VALUE_SCALES[value_scale]
+    missing = [source for source in mapping.values() if source not in frame.columns]
+    if missing:
+        raise ValueError(f"Missing required columns: {', '.join(missing)}")
+    return frame.assign(**{target: frame[source] for target, source in mapping.items()})
+
+
+def filter_series_type(frame: pd.DataFrame, series_type: str | None) -> pd.DataFrame:
+    if series_type in (None, "all"):
+        return frame
+    if "historical_series_type" not in frame.columns:
+        raise ValueError("historical_series_type is required to filter by series type.")
+    return frame.loc[frame["historical_series_type"].eq(series_type)]
+
+
+def read_combined(
+    path: Path, value_sources: list[str], trust_pickle: bool = False
+) -> pd.DataFrame:
+    if path.name.lower().endswith(PICKLE_SUFFIXES):
+        return read_export(path, trust_pickle=trust_pickle)
+    columns = pd.read_csv(path, nrows=0).columns
+    wanted = [*REQUIRED_COLUMNS, *value_sources, *SERIES_METADATA_COLUMNS]
+    return pd.read_csv(
+        path,
+        usecols=[column for column in wanted if column in columns],
+        low_memory=False,
+    )
+
+
+def read_scaled_detail(
+    path: Path,
+    value_scale: str = "raw",
+    base_denom_group: str | None = None,
+    trust_pickle: bool = False,
+    series_type: str | None = None,
+) -> pd.DataFrame:
+    value_sources = list(VALUE_SCALES[value_scale].values())
+    frame = read_combined(path, value_sources, trust_pickle)
+    missing = [
+        column for column in [*REQUIRED_COLUMNS, *value_sources] if column not in frame.columns
+    ]
+    if missing:
+        raise ValueError(f"Missing required columns: {', '.join(missing)}")
+    available_metadata = [
+        column for column in SERIES_METADATA_COLUMNS if column in frame.columns
+    ]
+    frame = frame[[*REQUIRED_COLUMNS, *value_sources, *available_metadata]]
+    detail = prepare_accuracy_data(select_value_scale(frame, value_scale))
+    detail = filter_series_type(detail, series_type)
+    if base_denom_group is not None:
+        lower, upper = BASE_DENOM_GROUPS[base_denom_group]
+        detail = detail.loc[detail["baseDenomId"].between(lower, upper)]
+    return detail
+
+
+def evaluate_paths(
+    paths: list[Path],
+    base_denom_group: str | None = None,
+    value_scale: str = "raw",
+    trust_pickle: bool = False,
+    series_type: str | None = None,
+) -> pd.DataFrame:
     summaries = []
     for path in paths:
         try:
-            columns = pd.read_csv(path, nrows=0).columns
-            missing = [column for column in REQUIRED_COLUMNS if column not in columns]
-            if missing:
-                raise ValueError(f"Missing required columns: {', '.join(missing)}")
-            available_metadata = [
-                column for column in SERIES_METADATA_COLUMNS if column in columns
-            ]
-            frame = pd.read_csv(
-                path,
-                usecols=[*REQUIRED_COLUMNS, *available_metadata],
-                low_memory=False,
+            detail = read_scaled_detail(
+                path, value_scale, base_denom_group, trust_pickle, series_type
             )
-            detail = prepare_accuracy_data(frame)
-            if base_denom_group is not None:
-                lower, upper = BASE_DENOM_GROUPS[base_denom_group]
-                detail = detail.loc[detail["baseDenomId"].between(lower, upper)]
             if detail.empty:
                 continue
             summary = summarize_accuracy(detail)
@@ -209,6 +271,7 @@ def evaluate_paths(paths: list[Path], base_denom_group: str | None = None) -> pd
             raise ValueError(f"{path.name}: {exc}") from exc
         summary.insert(0, "combined_file", path.name)
         summary.insert(1, "base_denom_group", base_denom_group or "all")
+        summary.insert(2, "value_scale", value_scale)
         summaries.append(summary)
     if not summaries:
         group = f" in baseDenomId group {base_denom_group}" if base_denom_group else ""
@@ -284,16 +347,37 @@ def write_nrmse_rms_histogram(summary: pd.DataFrame, path: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--file", type=Path, help="One combined forecast/actuals CSV or CSV.GZ file.")
+    source.add_argument(
+        "--file",
+        type=Path,
+        help="One combined forecast/actuals CSV, CSV.GZ, or pandas pickle file.",
+    )
     source.add_argument(
         "--folder",
         type=Path,
-        help="Folder of combined forecast/actuals CSV or CSV.GZ files.",
+        help="Folder of combined forecast/actuals CSV, CSV.GZ, or pickle files.",
+    )
+    parser.add_argument(
+        "--trust-pickle",
+        action="store_true",
+        help="Allow reading pandas pickles. Only use for files from a trusted producer.",
     )
     parser.add_argument(
         "--base-denom-group",
         choices=sorted(BASE_DENOM_GROUPS),
         help="Keep only forecast series with baseDenomId in this inclusive range.",
+    )
+    parser.add_argument(
+        "--value-scale",
+        choices=sorted(VALUE_SCALES),
+        default="raw",
+        help="raw uses best_forecast/actualDemand; normalized divides both by denom_value.",
+    )
+    parser.add_argument(
+        "--series-type",
+        choices=SERIES_TYPE_CHOICES,
+        default="all",
+        help="Keep only series with this historical_series_type (default: all).",
     )
     parser.add_argument(
         "--out",
@@ -309,14 +393,15 @@ def main() -> None:
         paths = [path for path in paths if path.resolve() != summary_path.resolve()]
         if not paths:
             raise ValueError("No combined forecast/actuals inputs remain after excluding the output.")
-        summary = evaluate_paths(paths, args.base_denom_group)
+        summary = evaluate_paths(
+            paths, args.base_denom_group, args.value_scale, args.trust_pickle, args.series_type
+        )
         args.out.mkdir(parents=True, exist_ok=True)
         summary.to_csv(summary_path, index=False)
         nrmse_rms_histogram_path = args.out / NRMSE_RMS_HISTOGRAM_NAME
         write_nrmse_rms_histogram(summary, nrmse_rms_histogram_path)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"Could not evaluate forecast accuracy: {exc}\n")
-    print(f"Wrote {len(summary):,} per-series accuracy rows to {summary_path}")
     print(f"Wrote {len(summary):,} per-series accuracy rows to {summary_path}")
     print(f"Wrote NRMSE_RMS histogram to {nrmse_rms_histogram_path}")
     print(f"Defined NRMSE_RMS series/run pairs: {int(summary['nrmse_rms'].notna().sum()):,}")

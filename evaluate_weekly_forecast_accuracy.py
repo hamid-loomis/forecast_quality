@@ -9,7 +9,14 @@ import pandas as pd
 from evaluate_forecast_accuracy import (
     BASE_DENOM_GROUPS,
     SERIES_METADATA_COLUMNS,
+    SERIES_TYPE_CHOICES,
+    VALUE_SCALES,
+    filter_series_type,
+    nrmse_rms_histogram_values,
     prepare_accuracy_data,
+    read_combined,
+    select_value_scale,
+    summarize_accuracy,
 )
 
 
@@ -23,6 +30,9 @@ SERIES_KEYS = ["unique_id", "ForecastRunDate", "baseDenomId"]
 WEEK_OUTPUT_NAME = "forecast_accuracy_by_week.csv"
 SERIES_OUTPUT_NAME = "forecast_accuracy_by_series_weekly.csv"
 HISTOGRAM_NAME = "weekly_nrmse_rms_histogram.png"
+NRMSE_BY_WEEK_OUTPUT_NAME = "nrmse_rms_by_week.csv"
+NRMSE_BY_WEEK_HISTOGRAM_NAME = "nrmse_rms_by_week_histograms.png"
+WEEKLY_AGGREGATE_BY_WEEK_HISTOGRAM_NAME = "weekly_aggregate_nrmse_rms_by_week_histograms.png"
 
 
 def metadata_for_groups(
@@ -177,13 +187,13 @@ def summarize_weekly_horizon(weeks: pd.DataFrame) -> pd.DataFrame:
     return summary
 
 
-def evaluate_file(
-    path: Path, base_denom_group: str | None = None
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    columns = pd.read_csv(path, nrows=0).columns
-    available_metadata = [
-        column for column in SERIES_METADATA_COLUMNS if column in columns
-    ]
+def load_weekly_detail(
+    path: Path,
+    base_denom_group: str | None = None,
+    value_scale: str = "raw",
+    trust_pickle: bool = False,
+    series_type: str | None = None,
+) -> pd.DataFrame:
     required = [
         "unique_id",
         "baseDenomId",
@@ -194,25 +204,70 @@ def evaluate_file(
         "actualDemand",
         "actual_match_status",
     ]
-    missing = [column for column in required if column not in columns]
+    value_sources = list(VALUE_SCALES[value_scale].values())
+    loaded = read_combined(path, value_sources, trust_pickle)
+    missing = [column for column in [*required, *value_sources] if column not in loaded.columns]
     if missing:
         raise ValueError(f"{path.name} is missing required columns: {', '.join(missing)}")
-    frame = pd.read_csv(
-        path,
-        usecols=[*required, *available_metadata],
-        low_memory=False,
-    )
+    available_metadata = [
+        column for column in SERIES_METADATA_COLUMNS if column in loaded.columns
+    ]
+    frame = loaded[[*required, *value_sources, *available_metadata]]
     try:
+        frame = select_value_scale(frame, value_scale)
+        frame = filter_series_type(frame, series_type)
         if base_denom_group is not None:
             lower, upper = BASE_DENOM_GROUPS[base_denom_group]
             frame = frame.loc[frame["baseDenomId"].between(lower, upper)]
         if frame.empty:
             raise ValueError(f"No rows found in baseDenomId group {base_denom_group}.")
-        detail = prepare_weekly_detail(frame)
-        weeks = summarize_weeks(detail)
-        horizon = summarize_weekly_horizon(weeks)
+        return prepare_weekly_detail(frame)
     except ValueError as exc:
         raise ValueError(f"{path.name}: {exc}") from exc
+
+
+def summarize_nrmse_by_week(detail: pd.DataFrame, weeks: pd.DataFrame) -> pd.DataFrame:
+    """Series NRMSE_RMS over only the scored days of each Monday-Sunday week."""
+    summaries = []
+    for week_start, rows in detail.groupby("week_start_date", sort=True):
+        summary = summarize_accuracy(rows)
+        summary.insert(3, "week_start_date", week_start)
+        summaries.append(summary)
+    by_week = pd.concat(summaries, ignore_index=True)
+    return by_week.merge(
+        weeks[[*WEEK_SUMMARY_KEYS, "week_status"]],
+        on=WEEK_SUMMARY_KEYS,
+        how="left",
+        validate="one_to_one",
+    )
+
+
+def summarize_file(
+    path: Path,
+    base_denom_group: str | None = None,
+    value_scale: str = "raw",
+    trust_pickle: bool = False,
+    series_type: str | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    detail = load_weekly_detail(
+        path, base_denom_group, value_scale, trust_pickle, series_type
+    )
+    try:
+        weeks = summarize_weeks(detail)
+        horizon = summarize_weekly_horizon(weeks)
+        by_week = summarize_nrmse_by_week(detail, weeks)
+    except ValueError as exc:
+        raise ValueError(f"{path.name}: {exc}") from exc
+    return weeks, horizon, by_week
+
+
+def evaluate_file(
+    path: Path,
+    base_denom_group: str | None = None,
+    value_scale: str = "raw",
+    trust_pickle: bool = False,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    weeks, horizon, _ = summarize_file(path, base_denom_group, value_scale, trust_pickle)
     return weeks, horizon
 
 
@@ -287,18 +342,110 @@ def write_weekly_histogram(summary: pd.DataFrame, path: Path) -> None:
         plt.close(figure)
 
 
+def write_nrmse_by_week_histograms(
+    by_week: pd.DataFrame,
+    path: Path,
+    title: str = "Series NRMSE_RMS within each complete week",
+) -> None:
+    """One log-scale histogram per complete week, sharing bins and y-axis."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    complete = by_week.loc[by_week["week_status"].eq("complete")]
+    week_starts = [pd.Timestamp(week) for week in sorted(complete["week_start_date"].unique())]
+    if not week_starts:
+        raise ValueError("No complete weeks to plot.")
+    panels = [
+        (week, *nrmse_rms_histogram_values(complete.loc[complete["week_start_date"].eq(week)]))
+        for week in week_starts
+    ]
+    all_positive = np.concatenate([values for _, values, _, _ in panels])
+    if all_positive.size:
+        lower = float(all_positive.min())
+        upper = float(all_positive.max())
+        if lower == upper:
+            lower = upper / 10
+        bins = np.geomspace(lower, upper, 41)
+
+    figure, axes = plt.subplots(
+        1, len(panels), figsize=(6 * len(panels), 5.5), sharey=True, squeeze=False
+    )
+    try:
+        for axis, (week, values, zero_scores, unscored) in zip(axes[0], panels):
+            if values.size:
+                axis.hist(values, bins=bins, color="#4C78A8", edgecolor="white")
+                median = float(np.median(values))
+                axis.axvline(
+                    median,
+                    color="#E45756",
+                    linestyle="--",
+                    label=f"Median: {median:,.3g}",
+                )
+                axis.set_xscale("log")
+                axis.legend()
+            else:
+                axis.text(
+                    0.5,
+                    0.5,
+                    "No positive NRMSE_RMS scores to plot",
+                    ha="center",
+                    va="center",
+                    transform=axis.transAxes,
+                )
+            week_end = week + pd.Timedelta(days=6)
+            axis.set(
+                title=f"{week:%b %d} to {week_end:%b %d, %Y}",
+                xlabel="NRMSE_RMS (log scale for positive values)",
+            )
+            axis.text(
+                0.99,
+                0.98,
+                f"Exact-zero NRMSE_RMS: {zero_scores:,}\nBlank: {unscored:,}",
+                ha="right",
+                va="top",
+                transform=axis.transAxes,
+            )
+            axis.grid(axis="y", alpha=0.25)
+        axes[0][0].set_ylabel("Number of series")
+        figure.suptitle(title)
+        figure.tight_layout()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        figure.savefig(path, dpi=160)
+    finally:
+        plt.close(figure)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--file",
         type=Path,
         required=True,
-        help="Combined forecast/actuals CSV or CSV.GZ file.",
+        help="Combined forecast/actuals CSV, CSV.GZ, or pandas pickle file.",
+    )
+    parser.add_argument(
+        "--trust-pickle",
+        action="store_true",
+        help="Allow reading pandas pickles. Only use for files from a trusted producer.",
     )
     parser.add_argument(
         "--base-denom-group",
         choices=sorted(BASE_DENOM_GROUPS),
         help="Keep only series in this inclusive baseDenomId group.",
+    )
+    parser.add_argument(
+        "--value-scale",
+        choices=sorted(VALUE_SCALES),
+        default="raw",
+        help="raw uses best_forecast/actualDemand; normalized divides both by denom_value.",
+    )
+    parser.add_argument(
+        "--series-type",
+        choices=SERIES_TYPE_CHOICES,
+        default="all",
+        help="Keep only series with this historical_series_type (default: all).",
     )
     parser.add_argument(
         "--out",
@@ -308,20 +455,50 @@ def main() -> None:
     )
     args = parser.parse_args()
     try:
-        weeks, horizon = evaluate_file(args.file, args.base_denom_group)
+        weeks, horizon, by_week = summarize_file(
+            args.file,
+            args.base_denom_group,
+            args.value_scale,
+            args.trust_pickle,
+            args.series_type,
+        )
+        weeks.insert(0, "value_scale", args.value_scale)
+        horizon.insert(0, "value_scale", args.value_scale)
+        by_week.insert(0, "value_scale", args.value_scale)
         args.out.mkdir(parents=True, exist_ok=True)
         week_path = args.out / WEEK_OUTPUT_NAME
         series_path = args.out / SERIES_OUTPUT_NAME
         histogram_path = args.out / HISTOGRAM_NAME
+        by_week_path = args.out / NRMSE_BY_WEEK_OUTPUT_NAME
+        by_week_histogram_path = args.out / NRMSE_BY_WEEK_HISTOGRAM_NAME
+        weekly_aggregate_histogram_path = args.out / WEEKLY_AGGREGATE_BY_WEEK_HISTOGRAM_NAME
         weeks.to_csv(week_path, index=False)
         horizon.to_csv(series_path, index=False)
         write_weekly_histogram(horizon, histogram_path)
+        by_week.to_csv(by_week_path, index=False)
+        has_complete_weeks = by_week["week_status"].eq("complete").any()
+        if has_complete_weeks:
+            write_nrmse_by_week_histograms(by_week, by_week_histogram_path)
+            write_nrmse_by_week_histograms(
+                weeks.rename(columns={"weekly_nrmse_rms": "nrmse_rms"}),
+                weekly_aggregate_histogram_path,
+                "Weekly-aggregated NRMSE_RMS within each complete week",
+            )
     except (OSError, ValueError) as exc:
         parser.exit(1, f"Could not evaluate weekly forecast accuracy: {exc}\n")
 
     print(f"Wrote {len(weeks):,} series/week rows to {week_path}")
     print(f"Wrote {len(horizon):,} series/horizon rows to {series_path}")
     print(f"Wrote weekly NRMSE_RMS histogram to {histogram_path}")
+    print(f"Wrote {len(by_week):,} series/week NRMSE_RMS rows to {by_week_path}")
+    if has_complete_weeks:
+        print(f"Wrote per-week NRMSE_RMS histograms to {by_week_histogram_path}")
+        print(
+            "Wrote weekly-aggregated per-week NRMSE_RMS histograms to "
+            f"{weekly_aggregate_histogram_path}"
+        )
+    else:
+        print("No complete weeks; per-week NRMSE_RMS histograms not written.")
     print(
         "Complete-week NRMSE defined: "
         f"{int(horizon['weekly_nrmse_rms'].notna().sum()):,}"
